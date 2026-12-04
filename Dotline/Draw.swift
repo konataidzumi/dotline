@@ -27,6 +27,18 @@ extension Game {
         ctx.stroke(Path(CGRect(x: src.x - 8, y: src.y - 8, width: 16, height: 16)),
                    with: .color(.white), lineWidth: 1.5)
 
+        // first-launch hint
+        if d.lifetime < 30 && d.resets == 0 {
+            var hint = ctx
+            hint.opacity = 0.35 + 0.35 * (sin(now * 3) + 1) / 2
+            let text = "TAP"
+            let dot: CGFloat = 2.5
+            let w = DotFont.width(text, dot: dot)
+            hint.fill(DotFont.path(text, at: CGPoint(x: size.width / 2 - w / 2, y: geo.y(1) + geo.R - 7 * dot / 2),
+                                   dot: dot),
+                      with: .color(.white))
+        }
+
         // sink with a short pulse on every sale
         let sink = geo.point(1)
         let sf = max(0, 1 - (now - r.sellFlash) / 0.18)
