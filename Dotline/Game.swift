@@ -6,6 +6,7 @@ import UIKit
 final class Game: ObservableObject {
     static let stationCount = 8
     static let maxLines = 4
+    static let stationMax = 10
     static let minSpacing = 0.016
     static let maxVisualSpeed = 0.12
     static let stationPos: [Double] = (0..<8).map { 0.07 + Double($0) * 0.86 / 7.0 }
@@ -69,10 +70,7 @@ final class Game: ObservableObject {
         for k in d.lines.indices {
             earned += stepLine(k, dt, gm)
         }
-        if earned > 0 {
-            d.money += earned
-            d.lifetime += earned
-        }
+        if earned > 0 { earn(earned) }
 
         autoAcc += dt
         if autoAcc >= 0.5 {
@@ -140,6 +138,12 @@ final class Game: ObservableObject {
         return earned
     }
 
+    private func earn(_ v: Double) {
+        d.money += v
+        d.lifetime += v
+        d.runLifetime += v
+    }
+
     private func spawn(_ k: Int, units: Double) {
         let golden = Double.random(in: 0..<1) < goldenChance
         let v = baseValue(k) * units * (golden ? goldenMult : 1)
@@ -149,8 +153,9 @@ final class Game: ObservableObject {
     // MARK: Economy
 
     static func milestone(_ l: Int, every: Int) -> Double { pow(2, Double(l / every)) }
+    /// Building a station gives x2, every further level adds +0.5 (max level 10 = x6.5).
     static func stationMult(_ l: Int) -> Double {
-        l == 0 ? 1 : Double(l + 1) * pow(2, Double(l / 10))
+        l == 0 ? 1 : 2 + 0.5 * Double(l - 1)
     }
     static func lineValueMult(_ k: Int) -> Double { pow(80, Double(k)) }
     static func lineCostMult(_ k: Int) -> Double { pow(100, Double(k)) }
@@ -225,16 +230,23 @@ final class Game: ObservableObject {
     private func costParams(_ k: Int, _ u: UpKind) -> (base: Double, g: Double) {
         let lm = Game.lineCostMult(k)
         switch u {
-        case .speed: return (20 * lm, 1.17)
-        case .rate: return (15 * lm, 1.15)
-        case .value: return (10 * lm, 1.14)
+        case .speed: return (20 * lm, 1.27)
+        case .rate: return (15 * lm, 1.25)
+        case .value: return (10 * lm, 1.25)
         case .station(let i):
-            let g = 1 + 0.75 * (1 - 0.04 * Double(shopLevel(.stationDiscount)))
+            let g = 1 + 2.5 * (1 - 0.04 * Double(shopLevel(.stationDiscount)))
             return (50 * pow(20, Double(i)) * lm, g)
         }
     }
 
+    /// How many more levels an upgrade can take (stations are capped).
+    func room(_ k: Int, _ u: UpKind) -> Int {
+        if case .station = u { return max(0, Game.stationMax - level(k, u)) }
+        return Int.max
+    }
+
     func cost(_ k: Int, _ u: UpKind, n: Int) -> Double {
+        if n > room(k, u) { return .infinity }
         let p = costParams(k, u)
         let c0 = p.base * pow(p.g, Double(level(k, u)))
         return c0 * (pow(p.g, Double(n)) - 1) / (p.g - 1)
@@ -245,7 +257,7 @@ final class Game: ObservableObject {
         let c0 = p.base * pow(p.g, Double(level(k, u)))
         guard d.money >= c0 else { return 0 }
         let est = Int(floor(log(d.money * (p.g - 1) / c0 + 1) / log(p.g)))
-        var m = min(max(est, 1), 10_000)
+        var m = min(max(est, 1), 10_000, max(room(k, u), 1))
         while m > 1 && cost(k, u, n: m) > d.money { m -= 1 }
         return m
     }
@@ -253,7 +265,7 @@ final class Game: ObservableObject {
     func buyCount(_ k: Int, _ u: UpKind) -> Int {
         switch buyMode {
         case .one: return 1
-        case .ten: return 10
+        case .ten: return max(1, min(10, room(k, u)))
         case .max: return max(1, maxAffordable(k, u))
         }
     }
@@ -284,7 +296,7 @@ final class Game: ObservableObject {
             let n = buyCount(k, u)
             let c = cost(k, u, n: n)
             return RowModel(kind: u, title: title, level: "\(level(k, u))", detail: detail, warn: warn,
-                            n: n, cost: c, canBuy: d.money >= c)
+                            n: n, cost: c, canBuy: d.money >= c, maxed: room(k, u) == 0)
         }
         let line = d.lines[k]
         r.append(make(.speed, "ЛЕНТА", "до \(fmt(cap(k)))/с" + msHint(line.speedLvl, every: 25)))
@@ -299,8 +311,10 @@ final class Game: ObservableObject {
             let detail: String
             if l == 0 {
                 detail = "построить → ×2"
+            } else if l >= Game.stationMax {
+                detail = "×\(fmt(Game.stationMult(l))) · максимум"
             } else {
-                detail = "×\(fmt(Game.stationMult(l))) → ×\(fmt(Game.stationMult(l + n)))" + (l < 10 ? "" : msHint(l, every: 10))
+                detail = "×\(fmt(Game.stationMult(l))) → ×\(fmt(Game.stationMult(l + n)))"
             }
             r.append(make(.station(i), "СТАНЦИЯ \(i + 1)", detail))
         }
@@ -400,17 +414,22 @@ final class Game: ObservableObject {
 
     // MARK: Prestige & chip shop
 
-    var chipsPotential: Int { Int(floor(sqrt(d.lifetime / 1e6))) }
-    var pendingChips: Int { max(0, chipsPotential - d.chips) }
+    /// Chips for one run grow with the log of what the run earned: 1B -> 1, 1T -> 16, 1AA -> 49.
+    static func chipsForRun(_ x: Double) -> Int {
+        x < 1e9 ? 0 : Int(pow(log10(x) - 8, 2))
+    }
+    var pendingChips: Int { Game.chipsForRun(d.runLifetime) }
     var freeChips: Int { d.chips - d.chipsSpent }
     var nextChipIn: Double {
-        max(0, pow(Double(max(chipsPotential, d.chips) + 1), 2) * 1e6 - d.lifetime)
+        let target = pow(10, 8 + sqrt(Double(pendingChips + 1)))
+        return max(0, target - d.runLifetime)
     }
 
     func prestige() {
         let p = pendingChips
         guard p > 0 else { return }
         d.chips += p
+        d.runLifetime = 0
         d.money = ShopItem.startCash(shopLevel(.startCash))
         d.lines = [LineState()]
         d.currentLine = 0
@@ -442,6 +461,8 @@ final class Game: ObservableObject {
         case .income: return d.bestIncome
         case .stationsBuilt: return Double(d.lines.map { $0.stations.filter { $0 > 0 }.count }.max() ?? 0)
         case .stationMax: return Double(d.lines.flatMap { $0.stations }.max() ?? 0)
+        case .stationsMaxed:
+            return Double(d.lines.map { $0.stations.filter { $0 >= Game.stationMax }.count }.max() ?? 0)
         case .speedLvl: return Double(d.lines.map { $0.speedLvl }.max() ?? 0)
         case .rateLvl: return Double(d.lines.map { $0.rateLvl }.max() ?? 0)
         case .valueLvl: return Double(d.lines.map { $0.valueLvl }.max() ?? 0)
@@ -487,8 +508,7 @@ final class Game: ObservableObject {
             var rest = 1.0
             for si in it.next..<Game.stationCount { rest *= Game.stationMult(d.lines[k].stations[si]) }
             let reward = it.value * rest * 3 * globalMult
-            d.money += reward
-            d.lifetime += reward
+            earn(reward)
             d.goldenCaught += 1
             if !turboActive { d.turboCharge = min(1, d.turboCharge + 0.25) }
             rt[k].pops.append(Pop(text: "+" + fmt(reward), t: now, red: true, pos: geo.point(it.s)))
@@ -524,8 +544,7 @@ final class Game: ObservableObject {
         if elapsed > 60 {
             let e = incomeBase * elapsed * offlineEff
             if e > 0 {
-                d.money += e
-                d.lifetime += e
+                earn(e)
                 offlineEarned = e
             }
         }

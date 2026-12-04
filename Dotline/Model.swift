@@ -65,6 +65,7 @@ struct RowModel: Identifiable {
     let n: Int
     let cost: Double
     let canBuy: Bool
+    let maxed: Bool
     var id: UpKind { kind }
 }
 
@@ -80,6 +81,7 @@ struct LineState: Codable {
 struct SaveData: Codable {
     var money: Double = 0
     var lifetime: Double = 0
+    var runLifetime: Double = 0  // earned since the last prestige
     var chips: Int = 0          // chips earned in total (give the passive bonus)
     var chipsSpent: Int = 0
     var lines: [LineState] = [LineState()]
@@ -109,6 +111,7 @@ struct SaveData: Codable {
         }
         money = get(.money, 0.0)
         lifetime = get(.lifetime, 0.0)
+        runLifetime = get(.runLifetime, lifetime)
         chips = get(.chips, 0)
         chipsSpent = get(.chipsSpent, 0)
         lines = get(.lines, [LineState()])
@@ -228,7 +231,7 @@ enum ShopItem: Int, CaseIterable {
 // MARK: - Achievements
 
 enum AchKind {
-    case lifetime, stationsBuilt, stationMax, speedLvl, rateLvl, valueLvl, golden, lines, resets, turbos, income
+    case lifetime, stationsBuilt, stationMax, stationsMaxed, speedLvl, rateLvl, valueLvl, golden, lines, resets, turbos, income
 }
 
 struct Ach: Identifiable {
@@ -249,9 +252,10 @@ let achievements: [Ach] = {
     for (i, t) in [1.0, 4, 8].enumerated() {
         a.append(Ach(id: "st\(i)", kind: .stationsBuilt, target: t, title: "Станций на линии: \(Int(t))"))
     }
-    for (i, t) in [10.0, 25, 50].enumerated() {
+    for (i, t) in [5.0, 10].enumerated() {
         a.append(Ach(id: "stm\(i)", kind: .stationMax, target: t, title: "Станция уровня \(Int(t))"))
     }
+    a.append(Ach(id: "stall", kind: .stationsMaxed, target: 8, title: "Все 8 станций на максимуме"))
     for (i, t) in [25.0, 50, 100].enumerated() {
         a.append(Ach(id: "sp\(i)", kind: .speedLvl, target: t, title: "Лента уровня \(Int(t))"))
         a.append(Ach(id: "rt\(i)", kind: .rateLvl, target: t, title: "Поток уровня \(Int(t))"))

@@ -202,6 +202,12 @@ struct UpgradeRowView: View {
                     .minimumScaleFactor(0.7)
             }
             Spacer(minLength: 8)
+            if row.maxed {
+                Text("МАКС")
+                    .font(.mono(11, .bold))
+                    .foregroundColor(.white.opacity(0.3))
+                    .frame(minWidth: 88, minHeight: 42)
+            } else {
             PillButton(enabled: row.canBuy, action: action, content: AnyView(
                 VStack(spacing: 3) {
                     DotText(fmt(row.cost), dot: 2, color: row.canBuy ? .black : .white.opacity(0.35))
@@ -212,6 +218,7 @@ struct UpgradeRowView: View {
                     }
                 }
             ))
+            }
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 11)
@@ -302,11 +309,11 @@ struct ChipsPanel: View {
                     .font(.mono(13, .semibold))
                     .foregroundColor(.nRed)
                 Spacer()
-                Text("чипов: \(game.d.chips) · ×\(fmtMult(game.chipBonus))")
+                Text("всего: \(game.d.chips) · ×\(fmtMult(game.chipBonus))")
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.5))
             }
-            Text("Сбрось фабрику и получи чипы. Каждый заработанный чип навсегда даёт +10% к доходу, даже если потратить его в магазине.")
+            Text("Сбрось фабрику и получи чипы. Чем больше заработал за партию, тем больше чипов: 1B даёт 1, 1T даёт 16, 1AA даёт 49. Каждый чип навсегда даёт +10% к доходу, даже если потратить его в магазине.")
                 .font(.mono(11))
                 .foregroundColor(.white.opacity(0.5))
                 .fixedSize(horizontal: false, vertical: true)
@@ -479,6 +486,7 @@ struct InfoPanel: View {
                 SectionTitle(text: "СТАТИСТИКА")
                 stat("В игре", fmtTime(game.d.playTime))
                 stat("Заработано всего", fmt(game.d.lifetime))
+                stat("За эту партию", fmt(game.d.runLifetime))
                 stat("Лучший доход", fmt(game.d.bestIncome) + "/с")
                 stat("Продано точек", fmt(game.d.itemsSold))
                 stat("Поймано красных", "\(game.d.goldenCaught)")
@@ -523,7 +531,9 @@ struct InfoPanel: View {
 
                 Свайп по ленте влево и вправо переключает линии. Все линии работают одновременно.
 
-                Когда накопятся чипы, перезапускай фабрику: чипы дают постоянный бонус и покупают автоматику.
+                Станция при постройке даёт ×2, каждый следующий уровень +0.5, максимум уровень 10.
+
+                Когда рост замедлится, перезапускай фабрику: чипы дают постоянный бонус и покупают автоматику.
                 """)
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.55))
