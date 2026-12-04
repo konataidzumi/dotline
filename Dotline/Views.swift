@@ -26,7 +26,7 @@ struct RootView: View {
                         .padding(.top, 8)
                     LineBar(game: game)
                         .padding(.horizontal, 22)
-                        .padding(.top, 12)
+                        .padding(.top, 10)
                     BeltView(game: game)
                         .frame(height: geo.size.height * 0.34)
                     PanelView(game: game)
@@ -34,6 +34,8 @@ struct RootView: View {
             }
             if let e = game.offlineEarned {
                 OfflineView(amount: e) { game.offlineEarned = nil }
+            } else if let daily = game.daily {
+                DailyView(info: daily) { game.daily = nil }
             }
         }
         .overlay(alignment: .top) {
@@ -47,7 +49,7 @@ struct RootView: View {
         .onAppear { game.start() }
         .onChange(of: phase) { p in
             switch p {
-            case .active: game.checkOffline()
+            case .active: game.onActive()
             default: game.save()
             }
         }
@@ -75,17 +77,38 @@ struct DotGrid: View {
 
 // MARK: - Header
 
+struct GemCount: View {
+    let count: Int
+    var dot: CGFloat = 2
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Diamond()
+                .fill(Color.nRed)
+                .overlay(Diamond().stroke(Color.white, lineWidth: 1))
+                .frame(width: dot * 5, height: dot * 5)
+            DotText("\(count)", dot: dot)
+        }
+    }
+}
+
 struct HeaderView: View {
     @ObservedObject var game: Game
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
-            HStack {
+            HStack(spacing: 14) {
                 DotText("DOTLINE", dot: 2, color: .white.opacity(0.45))
                 Spacer()
                 if game.globalMultNoTurbo > 1.0001 {
                     DotText("X" + fmtMult(game.globalMultNoTurbo), dot: 2, color: .nRed)
                 }
+                Button {
+                    game.tab = .gems
+                } label: {
+                    GemCount(count: game.d.gems)
+                }
+                .buttonStyle(.plain)
             }
             DotText(fmt(game.d.money), dot: 6)
             HStack(spacing: 10) {
@@ -136,7 +159,7 @@ struct TurboBar: View {
                 } label: {
                     Text("ТУРБО")
                         .font(.mono(11, .bold))
-                        .foregroundColor(ready ? .white : .white.opacity(0.3))
+                        .foregroundColor(ready ? .onAccent : .white.opacity(0.3))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(ready ? Color.nRed : Color.clear)
@@ -161,6 +184,9 @@ struct LineBar: View {
             DotText("LINE \(game.cur + 1)", dot: 2, color: .white.opacity(0.8))
             if game.cur > 0 {
                 DotText("X" + fmt(Game.lineValueMult(game.cur)), dot: 2, color: .white.opacity(0.35))
+            }
+            if game.d.lines[game.cur].lanes > 1 {
+                DotText("\(game.d.lines[game.cur].lanes) LANES", dot: 2, color: .white.opacity(0.35))
             }
             Spacer()
             HStack(spacing: 8) {
@@ -248,6 +274,47 @@ struct OfflineView: View {
                     .foregroundColor(.white.opacity(0.5))
                 DotText("+" + fmt(amount), dot: 5)
                 Text("фабрика работала без тебя")
+                    .font(.mono(11))
+                    .foregroundColor(.white.opacity(0.4))
+                Button(action: close) {
+                    Text("ЗАБРАТЬ")
+                        .font(.mono(13, .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 32)
+                        .padding(.vertical, 12)
+                        .background(Color.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+            }
+        }
+        .onTapGesture(perform: close)
+    }
+}
+
+struct DailyView: View {
+    let info: DailyInfo
+    let close: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.9).ignoresSafeArea()
+            VStack(spacing: 18) {
+                Text("ЕЖЕДНЕВНАЯ НАГРАДА")
+                    .font(.mono(12, .medium))
+                    .tracking(1.5)
+                    .foregroundColor(.white.opacity(0.5))
+                HStack(spacing: 10) {
+                    ForEach(1...7, id: \.self) { day in
+                        let pos = (info.streak - 1) % 7 + 1
+                        Circle()
+                            .fill(day <= pos ? Color.nRed : Color.white.opacity(0.15))
+                            .frame(width: day == 7 ? 12 : 8, height: day == 7 ? 12 : 8)
+                    }
+                }
+                GemCount(count: info.gems, dot: 5)
+                Text("день \(info.streak) подряд · на 7-й день 3 гема")
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.4))
                 Button(action: close) {

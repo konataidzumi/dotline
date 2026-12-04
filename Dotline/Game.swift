@@ -7,6 +7,7 @@ final class Game: ObservableObject {
     static let stationCount = 8
     static let maxLines = 4
     static let stationMax = 10
+    static let crateSize = 5
     static let minSpacing = 0.016
     static let maxVisualSpeed = 0.12
     static let stationPos: [Double] = (0..<8).map { 0.07 + Double($0) * 0.86 / 7.0 }
@@ -16,11 +17,14 @@ final class Game: ObservableObject {
     var now: Double = 0
     var beltSize: CGSize = .zero
     var turboUntil: Double = -1
+    var order: Order? = nil
 
     @Published var offlineEarned: Double? = nil
+    @Published var daily: DailyInfo? = nil
     @Published var toast: String? = nil
     @Published var tab: PanelTab = .shop
 
+    private var orderCooldownUntil: Double = 15
     private var toastUntil: Double = 0
     private var link: CADisplayLink?
     private let ticker = FrameTicker()
@@ -37,7 +41,9 @@ final class Game: ObservableObject {
 
     init() {
         load()
+        accentIndex = d.theme
         checkOffline()
+        checkDaily()
     }
 
     // MARK: Loop
@@ -64,13 +70,21 @@ final class Game: ObservableObject {
         if !turboActive {
             d.turboCharge = min(1, d.turboCharge + dt / 300)
         }
+        if gemLevel(.autoTurbo) > 0 && d.autoTurboOn && turboReady {
+            activateTurbo()
+        }
 
         let gm = globalMult
         var earned = 0.0
         for k in d.lines.indices {
             earned += stepLine(k, dt, gm)
         }
-        if earned > 0 { earn(earned) }
+        if earned > 0 {
+            earn(earned)
+            orderProgress(.earn, earned)
+        }
+
+        updateOrder()
 
         autoAcc += dt
         if autoAcc >= 0.5 {
@@ -96,29 +110,80 @@ final class Game: ObservableObject {
     }
 
     private func stepLine(_ k: Int, _ dt: Double, _ gm: Double) -> Double {
+        let line = d.lines[k]
+        let lanes = max(1, line.lanes)
         let vs = visualSpeed(k)
         let b = batch(k)
         rt[k].beltOffset += vs * dt
-        rt[k].spawnAcc += effRate(k) / b * dt
-        if rt[k].spawnAcc > 3 { rt[k].spawnAcc = 3 }
+        rt[k].spawnAcc += effRate(k) * Double(lanes) / b * dt
+        if rt[k].spawnAcc > 6 { rt[k].spawnAcc = 6 }
         while rt[k].spawnAcc >= 1 {
             rt[k].spawnAcc -= 1
-            spawn(k, units: b)
+            spawn(k, units: b, lane: rt[k].spawnCount % lanes)
+            rt[k].spawnCount += 1
         }
 
-        let st = d.lines[k].stations
+        var clones: [(Int, Item)] = []
+        var anyDead = false
+        let gMult = goldenMult
         for i in rt[k].items.indices {
             rt[k].items[i].s += vs * dt
             while rt[k].items[i].next < Game.stationCount
                     && rt[k].items[i].s >= Game.stationPos[rt[k].items[i].next] {
                 let si = rt[k].items[i].next
-                if st[si] > 0 {
-                    rt[k].items[i].value *= Game.stationMult(st[si])
+                let lvl = line.stations[si]
+                if lvl > 0 && !rt[k].items[i].dead {
+                    switch line.type(si) {
+                    case .mult:
+                        rt[k].items[i].value *= Game.multEff(lvl)
+                    case .paint:
+                        if !rt[k].items[i].golden && !rt[k].items[i].gem
+                            && Double.random(in: 0..<1) < Game.paintChance(lvl) {
+                            rt[k].items[i].golden = true
+                            rt[k].items[i].value *= gMult
+                        }
+                    case .clone:
+                        var p = Game.cloneChance(lvl)
+                        while p > 0 {
+                            if Double.random(in: 0..<1) < min(p, 1) {
+                                var c = rt[k].items[i]
+                                c.s -= 0.005
+                                c.next = si + 1
+                                c.gem = false
+                                c.pulse = now
+                                clones.append((i, c))
+                            }
+                            p -= 1
+                        }
+                    case .crate:
+                        rt[k].crateBuf[si] += rt[k].items[i].value
+                        rt[k].crateCnt[si] += 1
+                        rt[k].crateGold[si] = rt[k].crateGold[si] || rt[k].items[i].golden
+                        if rt[k].items[i].gem {
+                            // gems are never swallowed by a container
+                        } else if rt[k].crateCnt[si] < Game.crateSize {
+                            rt[k].items[i].dead = true
+                            anyDead = true
+                        } else {
+                            rt[k].items[i].value = rt[k].crateBuf[si] * Game.crateMult(lvl)
+                            rt[k].items[i].crate = true
+                            rt[k].items[i].golden = rt[k].crateGold[si]
+                            rt[k].crateBuf[si] = 0
+                            rt[k].crateCnt[si] = 0
+                            rt[k].crateGold[si] = false
+                        }
+                    }
                     rt[k].items[i].pulse = now
                     rt[k].flashes[si] = now
                 }
                 rt[k].items[i].next += 1
             }
+        }
+        for (i, c) in clones.reversed() {
+            rt[k].items.insert(c, at: min(i + 1, rt[k].items.count))
+        }
+        if anyDead {
+            rt[k].items.removeAll { $0.dead }
         }
 
         var earned = 0.0
@@ -127,7 +192,7 @@ final class Game: ObservableObject {
             earned += v
             d.itemsSold += b
             rt[k].sellFlash = now
-            if f.golden || now - rt[k].lastPop > 0.3 {
+            if f.golden || f.crate || now - rt[k].lastPop > 0.3 {
                 rt[k].pops.append(Pop(text: "+" + fmt(v), t: now, red: f.golden, pos: nil))
                 rt[k].lastPop = now
             }
@@ -144,35 +209,48 @@ final class Game: ObservableObject {
         d.runLifetime += v
     }
 
-    private func spawn(_ k: Int, units: Double) {
-        let golden = Double.random(in: 0..<1) < goldenChance
+    private func addGems(_ n: Int) {
+        d.gems += n
+        d.gemsTotal += n
+    }
+
+    private func spawn(_ k: Int, units: Double, lane: Int) {
+        let gem = Double.random(in: 0..<1) < gemChance
+        let golden = !gem && Double.random(in: 0..<1) < goldenChance
         let v = baseValue(k) * units * (golden ? goldenMult : 1)
-        rt[k].items.append(Item(s: 0, value: v, next: 0, golden: golden, pulse: -10))
+        rt[k].items.append(Item(s: 0, value: v, golden: golden, gem: gem, lane: lane))
     }
 
     // MARK: Economy
 
     static func milestone(_ l: Int, every: Int) -> Double { pow(2, Double(l / every)) }
-    /// Building a station gives x2, every further level adds +0.5 (max level 10 = x6.5).
-    static func stationMult(_ l: Int) -> Double {
-        l == 0 ? 1 : 2 + 0.5 * Double(l - 1)
-    }
+    /// Multiplier station: x2 when built, +0.5 per level (level 10 = x6.5).
+    static func multEff(_ l: Int) -> Double { l == 0 ? 1 : 2 + 0.5 * Double(l - 1) }
+    /// Paint station: chance to turn a dot red.
+    static func paintChance(_ l: Int) -> Double { min(0.6, 0.06 * Double(l)) }
+    /// Clone station: expected extra copies per dot.
+    static func cloneChance(_ l: Int) -> Double { 0.25 * Double(l) }
+    /// Container station: a crate is worth the sum of its 5 dots times this.
+    static func crateMult(_ l: Int) -> Double { l == 0 ? 1 : 2.5 + 0.6 * Double(l - 1) }
     static func lineValueMult(_ k: Int) -> Double { pow(80, Double(k)) }
     static func lineCostMult(_ k: Int) -> Double { pow(100, Double(k)) }
     static func lineUnlockCost(_ k: Int) -> Double { 2e5 * pow(5000, Double(k - 1)) }
 
     func shopLevel(_ s: ShopItem) -> Int { d.shop[s.rawValue] }
+    func gemLevel(_ g: GemItem) -> Int { d.gemShop[g.rawValue] }
 
     var chipBonus: Double { 1 + 0.1 * Double(d.chips) }
     var achBonus: Double { 1 + 0.05 * Double(d.achieved.count) }
+    var premiumBonus: Double { pow(2, Double(gemLevel(.premium))) }
     var turboActive: Bool { now < turboUntil }
     var turboPower: Double { 3 + Double(shopLevel(.turboPower)) }
     var turboDuration: Double { 30 + 6 * Double(shopLevel(.turboPower)) }
     var turboLeft: Double { max(0, turboUntil - now) }
-    var globalMultNoTurbo: Double { chipBonus * achBonus }
+    var globalMultNoTurbo: Double { chipBonus * achBonus * premiumBonus }
     var globalMult: Double { globalMultNoTurbo * (turboActive ? turboPower : 1) }
     var goldenChance: Double { (1.0 / 30.0) * (1 + 0.2 * Double(shopLevel(.golden))) }
     var goldenMult: Double { 7 + 3 * Double(shopLevel(.golden)) }
+    var gemChance: Double { (1.0 / 1500.0) * Double(1 + gemLevel(.magnet)) }
     var offlineEff: Double { 0.5 + 0.1 * Double(shopLevel(.offlineEff)) }
     var offlineCap: Double { (8 + 4 * Double(shopLevel(.offlineCap))) * 3600 }
 
@@ -191,12 +269,39 @@ final class Game: ObservableObject {
         let l = d.lines[k].valueLvl
         return Double(1 + l) * Game.milestone(l, every: 25) * Game.lineValueMult(k)
     }
+
+    /// Average effect of a station on income, used for display, offline and automation.
+    func stationEff(_ k: Int, _ i: Int) -> Double {
+        let line = d.lines[k]
+        let l = line.stations[i]
+        guard l > 0 else { return 1 }
+        switch line.type(i) {
+        case .mult: return Game.multEff(l)
+        case .paint: return 1 + Game.paintChance(l) * (goldenMult - 1)
+        case .clone: return 1 + Game.cloneChance(l)
+        case .crate: return Game.crateMult(l)
+        }
+    }
+
+    func stationLabel(_ k: Int, _ i: Int) -> String {
+        let line = d.lines[k]
+        let l = line.stations[i]
+        switch line.type(i) {
+        case .mult: return "X" + fmt(Game.multEff(l))
+        case .paint: return "\(Int((Game.paintChance(l) * 100).rounded()))%"
+        case .clone: return "+\(Int((Game.cloneChance(l) * 100).rounded()))%"
+        case .crate: return "X" + fmt(Game.crateMult(l))
+        }
+    }
+
     func totalMult(_ k: Int) -> Double {
-        d.lines[k].stations.reduce(1.0) { $0 * Game.stationMult($1) }
+        (0..<Game.stationCount).reduce(1.0) { $0 * stationEff(k, $1) }
     }
     func batch(_ k: Int) -> Double { max(1, speed(k) / Game.maxVisualSpeed) }
     func visualSpeed(_ k: Int) -> Double { speed(k) / batch(k) }
-    func lineIncome(_ k: Int) -> Double { effRate(k) * baseValue(k) * totalMult(k) }
+    func lineIncome(_ k: Int) -> Double {
+        effRate(k) * Double(d.lines[k].lanes) * baseValue(k) * totalMult(k)
+    }
 
     var incomeBase: Double { d.lines.indices.reduce(0.0) { $0 + lineIncome($1) } * globalMultNoTurbo }
     var income: Double { incomeBase * (turboActive ? turboPower : 1) }
@@ -235,7 +340,7 @@ final class Game: ObservableObject {
         case .value: return (10 * lm, 1.25)
         case .station(let i):
             let g = 1 + 2.5 * (1 - 0.04 * Double(shopLevel(.stationDiscount)))
-            return (50 * pow(20, Double(i)) * lm, g)
+            return (50 * pow(20, Double(i)) * lm * d.lines[k].type(i).costMult, g)
         }
     }
 
@@ -270,9 +375,12 @@ final class Game: ObservableObject {
         }
     }
 
-    func stationAvailable(_ k: Int, _ i: Int) -> Bool {
-        i == 0 || d.lines[k].stations[i - 1] > 0
+    /// A slot is shown if it is built or the previous one is built.
+    func stationVisible(_ k: Int, _ i: Int) -> Bool {
+        i == 0 || d.lines[k].stations[i - 1] > 0 || d.lines[k].stations[i] > 0
     }
+
+    func stationAvailable(_ k: Int, _ i: Int) -> Bool { stationVisible(k, i) }
 
     func buy(_ u: UpKind) {
         let k = cur
@@ -282,6 +390,26 @@ final class Game: ObservableObject {
         d.money -= c
         setLevel(k, u, level(k, u) + n)
         haptic(light)
+        objectWillChange.send()
+    }
+
+    func setStationType(_ i: Int, _ t: StationType) {
+        let k = cur
+        guard d.lines[k].stations[i] == 0 else { return }
+        d.lines[k].types[i] = t.rawValue
+        haptic(soft)
+        objectWillChange.send()
+    }
+
+    /// Tears a station down so another type can be built in its slot.
+    func demolish(_ i: Int) {
+        let k = cur
+        guard d.lines[k].stations[i] > 0 else { return }
+        d.lines[k].stations[i] = 0
+        rt[k].crateBuf[i] = 0
+        rt[k].crateCnt[i] = 0
+        rt[k].crateGold[i] = false
+        haptic(medium)
         objectWillChange.send()
     }
 
@@ -299,29 +427,62 @@ final class Game: ObservableObject {
                             n: n, cost: c, canBuy: d.money >= c, maxed: room(k, u) == 0)
         }
         let line = d.lines[k]
-        r.append(make(.speed, "ЛЕНТА", "до \(fmt(cap(k)))/с" + msHint(line.speedLvl, every: 25)))
+        r.append(make(.speed, "ЛЕНТА", "до \(fmt(cap(k)))/с на ленту" + msHint(line.speedLvl, every: 25)))
         r.append(make(.rate, "ПОТОК",
-                      overloaded(k) ? "лента не успевает: \(fmt(rate(k)))/с" : "\(fmt(rate(k)))/с" + msHint(line.rateLvl, every: 25),
+                      overloaded(k) ? "лента не успевает: \(fmt(rate(k)))/с" : "\(fmt(rate(k)))/с на ленту" + msHint(line.rateLvl, every: 25),
                       warn: overloaded(k)))
         r.append(make(.value, "ЦЕННОСТЬ", "база \(fmt(baseValue(k) * globalMultNoTurbo))" + msHint(line.valueLvl, every: 25)))
         for i in 0..<Game.stationCount {
-            guard stationAvailable(k, i) else { break }
+            guard stationVisible(k, i) else { break }
             let l = line.stations[i]
+            let t = line.type(i)
             let n = buyCount(k, .station(i))
+            let to = min(l + n, Game.stationMax)
             let detail: String
             if l == 0 {
-                detail = "построить → ×2"
+                detail = t.blurb
             } else if l >= Game.stationMax {
-                detail = "×\(fmt(Game.stationMult(l))) · максимум"
+                detail = stationText(t, l) + " · максимум"
             } else {
-                detail = "×\(fmt(Game.stationMult(l))) → ×\(fmt(Game.stationMult(l + n)))"
+                detail = stationText(t, l) + " → " + stationText(t, to)
             }
-            r.append(make(.station(i), "СТАНЦИЯ \(i + 1)", detail))
+            var m = make(.station(i), "СТАНЦИЯ \(i + 1)", detail)
+            m.stationType = t
+            m.built = l > 0
+            r.append(m)
         }
         return r
     }
 
-    // MARK: Lines
+    private func stationText(_ t: StationType, _ l: Int) -> String {
+        switch t {
+        case .mult: return "×" + fmt(Game.multEff(l))
+        case .paint: return "красит \(Int((Game.paintChance(l) * 100).rounded()))%"
+        case .clone: return "копии \(Int((Game.cloneChance(l) * 100).rounded()))%"
+        case .crate: return "ящик ×" + fmt(Game.crateMult(l))
+        }
+    }
+
+    // MARK: Lanes & lines
+
+    var maxLanes: Int { gemLevel(.lane3) > 0 ? 3 : 2 }
+
+    func laneCost(_ k: Int) -> Double? {
+        let n = d.lines[k].lanes
+        guard n < 3 else { return nil }
+        return (n == 1 ? 5e4 : 5e9) * Game.lineCostMult(k)
+    }
+
+    var laneLocked: Bool { d.lines[cur].lanes >= maxLanes }
+
+    func buyLane() {
+        let k = cur
+        guard !laneLocked, let c = laneCost(k), d.money >= c else { return }
+        d.money -= c
+        d.lines[k].lanes += 1
+        notify.notificationOccurred(.success)
+        objectWillChange.send()
+    }
 
     var nextLineCost: Double? {
         d.lines.count < Game.maxLines ? Game.lineUnlockCost(d.lines.count) : nil
@@ -333,6 +494,8 @@ final class Game: ObservableObject {
         d.lines.append(LineState())
         rt.append(LineRuntime())
         d.currentLine = d.lines.count - 1
+        addGems(1)
+        showToast("НОВАЯ ЛИНИЯ · +1 ГЕМ")
         notify.notificationOccurred(.success)
         objectWillChange.send()
     }
@@ -392,9 +555,10 @@ final class Game: ObservableObject {
         if bought { objectWillChange.send() }
     }
 
-    func setAuto(shop: Bool? = nil, stations: Bool? = nil) {
+    func setAuto(shop: Bool? = nil, stations: Bool? = nil, turbo: Bool? = nil) {
         if let v = shop { d.autoShopOn = v }
         if let v = stations { d.autoStationsOn = v }
+        if let v = turbo { d.autoTurboOn = v }
         haptic(soft)
         objectWillChange.send()
     }
@@ -410,6 +574,51 @@ final class Game: ObservableObject {
         d.turbosUsed += 1
         haptic(heavy)
         objectWillChange.send()
+    }
+
+    // MARK: Orders
+
+    private func updateOrder() {
+        if var o = order {
+            if o.progress >= o.target {
+                earn(o.reward)
+                d.ordersDone += 1
+                var msg = "ЗАКАЗ ВЫПОЛНЕН · +" + fmt(o.reward)
+                if d.ordersDone % 5 == 0 {
+                    addGems(1)
+                    msg += " · +1 ГЕМ"
+                }
+                showToast(msg)
+                notify.notificationOccurred(.success)
+                order = nil
+                orderCooldownUntil = now + 25
+            } else if now > o.deadline {
+                order = nil
+                orderCooldownUntil = now + 20
+            } else {
+                o.progress = min(o.progress, o.target)
+                order = o
+            }
+        } else if now > orderCooldownUntil && incomeBase > 0 {
+            let kind = OrderKind.allCases.randomElement() ?? .taps
+            let reward = max(incomeBase * 180, 50)
+            switch kind {
+            case .red:
+                order = Order(kind: .red, target: Double(Int.random(in: 2...4)), progress: 0,
+                              deadline: now + 120, reward: reward)
+            case .earn:
+                order = Order(kind: .earn, target: max(incomeBase * 90, 20), progress: 0,
+                              deadline: now + 60, reward: reward)
+            case .taps:
+                order = Order(kind: .taps, target: 25, progress: 0, deadline: now + 20, reward: reward)
+            }
+        }
+    }
+
+    private func orderProgress(_ kind: OrderKind, _ v: Double) {
+        guard var o = order, o.kind == kind else { return }
+        o.progress += v
+        order = o
     }
 
     // MARK: Prestige & chip shop
@@ -431,11 +640,14 @@ final class Game: ObservableObject {
         d.chips += p
         d.runLifetime = 0
         d.money = ShopItem.startCash(shopLevel(.startCash))
-        d.lines = [LineState()]
+        d.lines = gemLevel(.keepLine) > 0 ? [LineState(), LineState()] : [LineState()]
         d.currentLine = 0
         d.resets += 1
-        rt = [LineRuntime()]
+        rt = d.lines.map { _ in LineRuntime() }
         turboUntil = -1
+        order = nil
+        addGems(2)
+        showToast("ПЕРЕЗАПУСК · +\(p) ЧИП. · +2 ГЕМА")
         notify.notificationOccurred(.success)
         save()
         objectWillChange.send()
@@ -451,6 +663,65 @@ final class Game: ObservableObject {
         d.shop[s.rawValue] += 1
         haptic(medium)
         objectWillChange.send()
+    }
+
+    // MARK: Gem shop & themes
+
+    func gemCost(_ g: GemItem) -> Int { g.cost(level: gemLevel(g)) }
+
+    func gemMaxed(_ g: GemItem) -> Bool { g.maxLevel > 0 && gemLevel(g) >= g.maxLevel }
+
+    func canBuyGem(_ g: GemItem) -> Bool {
+        guard !gemMaxed(g), d.gems >= gemCost(g) else { return false }
+        if g == .instantTurbo { return !turboActive && d.turboCharge < 1 }
+        if g == .warp { return incomeBase > 0 }
+        return true
+    }
+
+    func buyGem(_ g: GemItem) {
+        guard canBuyGem(g) else { return }
+        d.gems -= gemCost(g)
+        switch g {
+        case .warp:
+            let e = incomeBase * 7200
+            earn(e)
+            showToast("СКАЧОК ВРЕМЕНИ · +" + fmt(e))
+        case .instantTurbo:
+            d.turboCharge = 1
+        default:
+            d.gemShop[g.rawValue] += 1
+        }
+        notify.notificationOccurred(.success)
+        objectWillChange.send()
+    }
+
+    var anyGemAffordable: Bool {
+        GemItem.allCases.contains { $0 != .instantTurbo && $0 != .warp && canBuyGem($0) }
+    }
+
+    func themeAction(_ i: Int) {
+        if d.themesOwned.contains(i) {
+            d.theme = i
+            accentIndex = i
+            haptic(soft)
+        } else if d.gems >= themeCost {
+            d.gems -= themeCost
+            d.themesOwned.append(i)
+            d.theme = i
+            accentIndex = i
+            notify.notificationOccurred(.success)
+        }
+        objectWillChange.send()
+    }
+
+    private func checkDaily() {
+        let day = Int((Date().timeIntervalSince1970 + Double(TimeZone.current.secondsFromGMT())) / 86400)
+        guard day > d.lastDaily else { return }
+        d.dailyStreak = day == d.lastDaily + 1 ? d.dailyStreak + 1 : 1
+        d.lastDaily = day
+        let g = d.dailyStreak % 7 == 0 ? 3 : 1
+        addGems(g)
+        daily = DailyInfo(streak: d.dailyStreak, gems: g)
     }
 
     // MARK: Achievements
@@ -470,6 +741,15 @@ final class Game: ObservableObject {
         case .lines: return Double(d.lines.count)
         case .resets: return Double(d.resets)
         case .turbos: return Double(d.turbosUsed)
+        case .gems: return Double(d.gemsTotal)
+        case .orders: return Double(d.ordersDone)
+        case .lanes: return Double(d.lines.map { $0.lanes }.max() ?? 1)
+        case .typesUsed:
+            var used = Set<Int>()
+            for line in d.lines {
+                for i in 0..<Game.stationCount where line.stations[i] > 0 { used.insert(line.types[i]) }
+            }
+            return Double(used.count)
         }
     }
 
@@ -479,13 +759,14 @@ final class Game: ObservableObject {
         for a in achievements where !d.achieved.contains(a.id) {
             if achValue(a.kind) >= a.target {
                 d.achieved.append(a.id)
-                showToast("ЗАДАЧА · \(a.title.uppercased()) · +5%")
+                addGems(1)
+                showToast("ЗАДАЧА · \(a.title.uppercased()) · +5% · +1 ГЕМ")
                 notify.notificationOccurred(.success)
             }
         }
     }
 
-    private func showToast(_ s: String) {
+    func showToast(_ s: String) {
         toast = s
         toastUntil = now + 2.8
     }
@@ -496,31 +777,50 @@ final class Game: ObservableObject {
         guard beltSize.width > 0 else { return }
         let k = cur
         let geo = BeltGeo(size: beltSize)
+        let offs = BeltGeo.laneOffsets(d.lines[k].lanes)
         var best: Int? = nil
         var bestD: CGFloat = 30
-        for (i, it) in rt[k].items.enumerated() where it.golden {
-            let q = geo.point(it.s)
+        var bestIsGem = false
+        for (i, it) in rt[k].items.enumerated() where it.golden || it.gem {
+            let q = geo.point(it.s, offset: offs[min(it.lane, offs.count - 1)])
             let dist = hypot(q.x - p.x, q.y - p.y)
-            if dist < bestD { bestD = dist; best = i }
+            // gems win ties: they are much rarer
+            if dist < bestD || (it.gem && !bestIsGem && dist < 30) {
+                bestD = dist
+                best = i
+                bestIsGem = it.gem
+            }
         }
         if let i = best {
             let it = rt[k].items[i]
+            let pos = geo.point(it.s, offset: offs[min(it.lane, offs.count - 1)])
+            if it.gem {
+                addGems(1)
+                rt[k].pops.append(Pop(text: "+1 GEM", t: now, red: true, pos: pos))
+                rt[k].items.remove(at: i)
+                notify.notificationOccurred(.success)
+                objectWillChange.send()
+                return
+            }
             var rest = 1.0
-            for si in it.next..<Game.stationCount { rest *= Game.stationMult(d.lines[k].stations[si]) }
+            for si in it.next..<Game.stationCount { rest *= stationEff(k, si) }
             let reward = it.value * rest * 3 * globalMult
             earn(reward)
+            orderProgress(.earn, reward)
+            orderProgress(.red, 1)
             d.goldenCaught += 1
             if !turboActive { d.turboCharge = min(1, d.turboCharge + 0.25) }
-            rt[k].pops.append(Pop(text: "+" + fmt(reward), t: now, red: true, pos: geo.point(it.s)))
+            rt[k].pops.append(Pop(text: "+" + fmt(reward), t: now, red: true, pos: pos))
             rt[k].items.remove(at: i)
             haptic(medium)
             objectWillChange.send()
             return
         }
         d.taps += 1
+        orderProgress(.taps, 1)
         if !turboActive { d.turboCharge = min(1, d.turboCharge + 0.02) }
         if (rt[k].items.last?.s ?? 1) >= Game.minSpacing {
-            spawn(k, units: batch(k))
+            spawn(k, units: batch(k), lane: 0)
         }
         haptic(soft)
     }
@@ -550,6 +850,11 @@ final class Game: ObservableObject {
         }
     }
 
+    func onActive() {
+        checkOffline()
+        checkDaily()
+    }
+
     func save() {
         saveAcc = 0
         d.lastSeen = Date().timeIntervalSince1970
@@ -566,10 +871,11 @@ final class Game: ObservableObject {
             var s = SaveData()
             s.money = old.money
             s.lifetime = old.lifetime
+            s.runLifetime = old.lifetime
             s.chips = old.chips
             s.resets = old.resets
             s.lines = [LineState(speedLvl: old.speedLvl, rateLvl: old.rateLvl, valueLvl: old.valueLvl,
-                                 stations: old.stations)]
+                                 stations: old.stations.map { min($0, Game.stationMax) })]
             d = s
         }
         d.normalize()
@@ -578,8 +884,11 @@ final class Game: ObservableObject {
 
     func hardReset() {
         d = SaveData()
+        d.lastDaily = Int((Date().timeIntervalSince1970 + Double(TimeZone.current.secondsFromGMT())) / 86400)
+        accentIndex = 0
         rt = [LineRuntime()]
         turboUntil = -1
+        order = nil
         save()
         objectWillChange.send()
     }

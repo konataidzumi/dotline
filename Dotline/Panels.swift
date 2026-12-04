@@ -8,11 +8,12 @@ struct PanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             TabBar(game: game)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 8)
             Divider_()
             switch game.tab {
             case .shop: ShopPanel(game: game)
             case .chips: ChipsPanel(game: game)
+            case .gems: GemsPanel(game: game)
             case .tasks: TasksPanel(game: game)
             case .info: InfoPanel(game: game)
             }
@@ -39,7 +40,9 @@ struct TabBar: View {
                     VStack(spacing: 5) {
                         Text(t.label)
                             .font(.mono(11, .bold))
-                            .tracking(1)
+                            .tracking(0.5)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                             .foregroundColor(game.tab == t ? .white : .white.opacity(0.35))
                         Circle()
                             .fill(dotColor(t))
@@ -62,6 +65,8 @@ struct TabBar: View {
     private func badge(_ t: PanelTab) -> Bool {
         switch t {
         case .chips: return game.pendingChips > 0 || game.anyShopAffordable
+        case .gems: return game.anyGemAffordable
+        case .shop: return game.order != nil && game.tab != .shop
         default: return false
         }
     }
@@ -122,10 +127,20 @@ struct DotToggle: View {
     }
 }
 
+struct MaxLabel: View {
+    var body: some View {
+        Text("МАКС")
+            .font(.mono(11, .bold))
+            .foregroundColor(.white.opacity(0.3))
+            .frame(minWidth: 88, minHeight: 42)
+    }
+}
+
 // MARK: - ЦЕХ
 
 struct ShopPanel: View {
     @ObservedObject var game: Game
+    @State private var demolishSlot: Int? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -164,19 +179,155 @@ struct ShopPanel: View {
 
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
-                    ForEach(game.rows) { row in
-                        UpgradeRowView(row: row) { game.buy(row.kind) }
+                    if let o = game.order {
+                        OrderCard(order: o, timeLeft: max(0, o.deadline - game.now))
                         Divider_(opacity: 0.08).padding(.horizontal, 22)
                     }
+                    ForEach(game.rows) { row in
+                        if case .station(let i) = row.kind {
+                            stationRow(row, i)
+                        } else {
+                            UpgradeRowView(row: row) { game.buy(row.kind) }
+                        }
+                        Divider_(opacity: 0.08).padding(.horizontal, 22)
+                    }
+                    laneRow
                     if let c = game.nextLineCost {
                         NewLineRow(index: game.d.lines.count, cost: c, canBuy: game.d.money >= c) {
                             game.unlockLine()
                         }
                     }
+                    Text("Долгое нажатие на станцию: снести её и поставить другой тип.")
+                        .font(.mono(10))
+                        .foregroundColor(.white.opacity(0.25))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 22)
+                        .padding(.top, 8)
                 }
                 .padding(.bottom, 30)
             }
         }
+        .alert("Снести станцию?", isPresented: Binding(get: { demolishSlot != nil }, set: { if !$0 { demolishSlot = nil } })) {
+            Button("Отмена", role: .cancel) { demolishSlot = nil }
+            Button("Снести", role: .destructive) {
+                if let i = demolishSlot { game.demolish(i) }
+                demolishSlot = nil
+            }
+        } message: {
+            Text("Уровни станции пропадут, деньги не вернутся. Потом можно построить другой тип.")
+        }
+    }
+
+    @ViewBuilder
+    private func stationRow(_ row: RowModel, _ i: Int) -> some View {
+        VStack(spacing: 0) {
+            UpgradeRowView(row: row) { game.buy(row.kind) }
+            if !row.built {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(StationType.allCases, id: \.self) { t in
+                            Button {
+                                game.setStationType(i, t)
+                            } label: {
+                                Text(t.chip)
+                                    .font(.mono(11, .bold))
+                                    .foregroundColor(row.stationType == t ? .black : .white.opacity(0.7))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(row.stationType == t ? Color.white : Color.clear)
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(Color.white.opacity(row.stationType == t ? 0 : 0.25), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 22)
+                }
+                .padding(.bottom, 10)
+            }
+        }
+        .contentShape(Rectangle())
+        .onLongPressGesture(minimumDuration: 0.6) {
+            if row.built { demolishSlot = i }
+        }
+    }
+
+    @ViewBuilder
+    private var laneRow: some View {
+        let k = game.cur
+        let lanes = game.d.lines[k].lanes
+        if lanes < 3 {
+            let locked = game.laneLocked
+            let c = game.laneCost(k) ?? .infinity
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(lanes == 1 ? "ВТОРАЯ ЛЕНТА" : "ТРЕТЬЯ ЛЕНТА")
+                        .font(.mono(13, .semibold))
+                        .foregroundColor(.white)
+                    Text(locked ? "нужен гем-апгрейд «Третья лента»" : "параллельная лента · поток ×\(lanes + 1)/\(lanes)")
+                        .font(.mono(11))
+                        .foregroundColor(locked ? .nRed : .white.opacity(0.5))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                Spacer(minLength: 8)
+                if locked {
+                    Button {
+                        game.tab = .gems
+                    } label: {
+                        Text("ГЕМЫ")
+                            .font(.mono(11, .bold))
+                            .foregroundColor(.white.opacity(0.6))
+                            .frame(minWidth: 88, minHeight: 42)
+                            .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    PillButton(enabled: game.d.money >= c, action: { game.buyLane() }, content: AnyView(
+                        DotText(fmt(c), dot: 2, color: game.d.money >= c ? .black : .white.opacity(0.35))
+                    ))
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 12)
+            Divider_(opacity: 0.08).padding(.horizontal, 22)
+        }
+    }
+}
+
+struct OrderCard: View {
+    let order: Order
+    let timeLeft: Double
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("ЗАКАЗ")
+                    .font(.mono(11, .bold))
+                    .tracking(1.5)
+                    .foregroundColor(.nRed)
+                Spacer()
+                Text("\(Int(ceil(timeLeft))) с")
+                    .font(.mono(11, .bold))
+                    .foregroundColor(timeLeft < 10 ? .nRed : .white.opacity(0.6))
+            }
+            Text(order.title)
+                .font(.mono(13, .semibold))
+                .foregroundColor(.white)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.1))
+                    Capsule().fill(Color.nRed)
+                        .frame(width: max(3, g.size.width * CGFloat(min(1, order.progress / max(order.target, 1e-9)))))
+                }
+            }
+            .frame(height: 4)
+            Text("награда: \(fmt(order.reward)) · каждый 5-й заказ +1 гем")
+                .font(.mono(10))
+                .foregroundColor(.white.opacity(0.45))
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
     }
 }
 
@@ -191,9 +342,16 @@ struct UpgradeRowView: View {
                     Text(row.title)
                         .font(.mono(13, .semibold))
                         .foregroundColor(.white)
-                    Text(row.level)
-                        .font(.mono(11))
-                        .foregroundColor(.white.opacity(0.4))
+                    if let t = row.stationType {
+                        Text(t.title)
+                            .font(.mono(10, .bold))
+                            .foregroundColor(row.built ? .nRed : .white.opacity(0.4))
+                    }
+                    if row.built {
+                        Text(row.level)
+                            .font(.mono(11))
+                            .foregroundColor(.white.opacity(0.4))
+                    }
                 }
                 Text(row.detail)
                     .font(.mono(11))
@@ -203,21 +361,18 @@ struct UpgradeRowView: View {
             }
             Spacer(minLength: 8)
             if row.maxed {
-                Text("МАКС")
-                    .font(.mono(11, .bold))
-                    .foregroundColor(.white.opacity(0.3))
-                    .frame(minWidth: 88, minHeight: 42)
+                MaxLabel()
             } else {
-            PillButton(enabled: row.canBuy, action: action, content: AnyView(
-                VStack(spacing: 3) {
-                    DotText(fmt(row.cost), dot: 2, color: row.canBuy ? .black : .white.opacity(0.35))
-                    if row.n > 1 {
-                        Text("+\(row.n)")
-                            .font(.mono(9, .bold))
-                            .foregroundColor(row.canBuy ? .black.opacity(0.55) : .white.opacity(0.3))
+                PillButton(enabled: row.canBuy, action: action, content: AnyView(
+                    VStack(spacing: 3) {
+                        DotText(fmt(row.cost), dot: 2, color: row.canBuy ? .black : .white.opacity(0.35))
+                        if row.n > 1 {
+                            Text("+\(row.n)")
+                                .font(.mono(9, .bold))
+                                .foregroundColor(row.canBuy ? .black.opacity(0.55) : .white.opacity(0.3))
+                        }
                     }
-                }
-            ))
+                ))
             }
         }
         .padding(.horizontal, 22)
@@ -237,7 +392,7 @@ struct NewLineRow: View {
                 Text("НОВАЯ ЛИНИЯ \(index + 1)")
                     .font(.mono(13, .semibold))
                     .foregroundColor(.nRed)
-                Text("точки дороже ×\(fmt(Game.lineValueMult(index))) · работает параллельно")
+                Text("точки дороже ×\(fmt(Game.lineValueMult(index))) · работает параллельно · +1 гем")
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.5))
                     .lineLimit(2)
@@ -245,7 +400,7 @@ struct NewLineRow: View {
             }
             Spacer(minLength: 8)
             PillButton(enabled: canBuy, red: true, action: action, content: AnyView(
-                DotText(fmt(cost), dot: 2, color: canBuy ? .white : .white.opacity(0.35))
+                DotText(fmt(cost), dot: 2, color: canBuy ? .onAccent : .white.opacity(0.35))
             ))
         }
         .padding(.horizontal, 22)
@@ -268,12 +423,12 @@ struct ChipsPanel: View {
                 if game.shopLevel(.autoShop) > 0 || game.shopLevel(.autoStations) > 0 {
                     SectionTitle(text: "АВТОМАТИКА")
                     if game.shopLevel(.autoShop) > 0 {
-                        toggleRow("Лента, поток, ценность", on: game.d.autoShopOn) {
+                        ToggleRow(title: "Лента, поток, ценность", on: game.d.autoShopOn) {
                             game.setAuto(shop: !game.d.autoShopOn)
                         }
                     }
                     if game.shopLevel(.autoStations) > 0 {
-                        toggleRow("Станции", on: game.d.autoStationsOn) {
+                        ToggleRow(title: "Станции", on: game.d.autoStationsOn) {
                             game.setAuto(stations: !game.d.autoStationsOn)
                         }
                     }
@@ -297,7 +452,7 @@ struct ChipsPanel: View {
             Button("Отмена", role: .cancel) {}
             Button("Перезапуск", role: .destructive) { game.prestige() }
         } message: {
-            Text("Деньги, линии и улучшения обнулятся. Получишь чипов: \(game.pendingChips). Задачи и магазин чипов останутся.")
+            Text("Деньги, линии и улучшения обнулятся. Получишь чипов: \(game.pendingChips) и 2 гема. Задачи, гемы и магазины останутся.")
         }
     }
 
@@ -313,7 +468,7 @@ struct ChipsPanel: View {
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.5))
             }
-            Text("Сбрось фабрику и получи чипы. Чем больше заработал за партию, тем больше чипов: 1B даёт 1, 1T даёт 16, 1AA даёт 49. Каждый чип навсегда даёт +10% к доходу, даже если потратить его в магазине.")
+            Text("Сбрось фабрику и получи чипы. Чем больше заработал за партию, тем больше чипов: 1B даёт 1, 1T даёт 16, 1AA даёт 49. Каждый чип навсегда даёт +10% к доходу, даже если потратить его в магазине. Плюс 2 гема за каждый перезапуск.")
                 .font(.mono(11))
                 .foregroundColor(.white.opacity(0.5))
                 .fixedSize(horizontal: false, vertical: true)
@@ -325,7 +480,7 @@ struct ChipsPanel: View {
             } label: {
                 Text(pending > 0 ? "ПЕРЕЗАПУСТИТЬ  +\(pending)" : "ПОКА РАНО")
                     .font(.mono(12, .bold))
-                    .foregroundColor(pending > 0 ? .white : .white.opacity(0.3))
+                    .foregroundColor(pending > 0 ? .onAccent : .white.opacity(0.3))
                     .frame(maxWidth: .infinity, minHeight: 42)
                     .background(pending > 0 ? Color.nRed : Color.clear)
                     .clipShape(Capsule())
@@ -339,7 +494,21 @@ struct ChipsPanel: View {
         .padding(.vertical, 16)
     }
 
-    private func toggleRow(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
+    private func shopRow(_ s: ShopItem) -> some View {
+        let l = game.shopLevel(s)
+        let maxed = l >= s.maxLevel
+        let can = game.canBuyShop(s)
+        return ShopRow(title: s.title, level: "\(l)/\(s.maxLevel)", detail: s.detail(level: l), maxed: maxed,
+                       can: can, cost: game.shopCost(s), unit: "чип.") { game.buyShop(s) }
+    }
+}
+
+struct ToggleRow: View {
+    let title: String
+    let on: Bool
+    let action: () -> Void
+
+    var body: some View {
         HStack {
             Text(title)
                 .font(.mono(12))
@@ -350,22 +519,32 @@ struct ChipsPanel: View {
         .padding(.horizontal, 22)
         .padding(.vertical, 8)
     }
+}
 
-    private func shopRow(_ s: ShopItem) -> some View {
-        let l = game.shopLevel(s)
-        let maxed = l >= s.maxLevel
-        let can = game.canBuyShop(s)
-        return HStack(spacing: 12) {
+struct ShopRow: View {
+    let title: String
+    let level: String
+    let detail: String
+    let maxed: Bool
+    let can: Bool
+    let cost: Int
+    let unit: String
+    let action: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(s.title)
+                    Text(title)
                         .font(.mono(13, .semibold))
                         .foregroundColor(.white)
-                    Text("\(l)/\(s.maxLevel)")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text(level)
                         .font(.mono(11))
                         .foregroundColor(.white.opacity(0.4))
                 }
-                Text(s.detail(level: l))
+                Text(detail)
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.5))
                     .lineLimit(2)
@@ -373,23 +552,122 @@ struct ChipsPanel: View {
             }
             Spacer(minLength: 8)
             if maxed {
-                Text("МАКС")
-                    .font(.mono(11, .bold))
-                    .foregroundColor(.white.opacity(0.3))
-                    .frame(minWidth: 88)
+                MaxLabel()
             } else {
-                PillButton(enabled: can, red: true, action: { game.buyShop(s) }, content: AnyView(
+                PillButton(enabled: can, red: true, action: action, content: AnyView(
                     VStack(spacing: 2) {
-                        DotText("\(game.shopCost(s))", dot: 2, color: can ? .white : .white.opacity(0.35))
-                        Text("чип.")
+                        DotText("\(cost)", dot: 2, color: can ? .onAccent : .white.opacity(0.35))
+                        Text(unit)
                             .font(.mono(9, .bold))
-                            .foregroundColor(can ? .white.opacity(0.7) : .white.opacity(0.3))
+                            .foregroundColor(can ? Color.onAccent.opacity(0.7) : .white.opacity(0.3))
                     }
                 ))
             }
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 11)
+    }
+}
+
+// MARK: - ГЕМЫ
+
+struct GemsPanel: View {
+    @ObservedObject var game: Game
+
+    var body: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        GemCount(count: game.d.gems, dot: 4)
+                        Spacer()
+                        Text("всего собрано: \(game.d.gemsTotal)")
+                            .font(.mono(11))
+                            .foregroundColor(.white.opacity(0.45))
+                    }
+                    Text("Гемы нельзя купить, только заработать. Игра полностью бесплатная.")
+                        .font(.mono(11, .semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("""
+                    · редкий ромб на ленте: успей тапнуть
+                    · каждая задача: +1
+                    · перезапуск: +2 · новая линия: +1
+                    · каждый 5-й заказ: +1
+                    · ежедневная награда: +1, на 7-й день +3
+                    """)
+                        .font(.mono(11))
+                        .foregroundColor(.white.opacity(0.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
+                Divider_(opacity: 0.08).padding(.horizontal, 22)
+
+                if game.gemLevel(.autoTurbo) > 0 {
+                    ToggleRow(title: "Автотурбо", on: game.d.autoTurboOn) {
+                        game.setAuto(turbo: !game.d.autoTurboOn)
+                    }
+                    Divider_(opacity: 0.08).padding(.horizontal, 22)
+                }
+
+                SectionTitle(text: "ГЕМ-МАГАЗИН")
+                ForEach(GemItem.allCases, id: \.self) { g in
+                    let l = game.gemLevel(g)
+                    ShopRow(title: g.title,
+                            level: g.maxLevel == 0 ? "∞" : "\(l)/\(g.maxLevel)",
+                            detail: g.detail(level: l),
+                            maxed: game.gemMaxed(g),
+                            can: game.canBuyGem(g),
+                            cost: game.gemCost(g),
+                            unit: "гем.") { game.buyGem(g) }
+                    Divider_(opacity: 0.08).padding(.horizontal, 22)
+                }
+
+                SectionTitle(text: "ТЕМЫ · \(themeCost) ГЕМОВ")
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    ForEach(themes.indices, id: \.self) { i in
+                        themeTile(i)
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 8)
+            }
+            .padding(.bottom, 30)
+        }
+    }
+
+    private func themeTile(_ i: Int) -> some View {
+        let owned = game.d.themesOwned.contains(i)
+        let active = game.d.theme == i
+        let can = owned || game.d.gems >= themeCost
+        return Button {
+            game.themeAction(i)
+        } label: {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(themes[i].color)
+                    .frame(width: 14, height: 14)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(themes[i].name)
+                        .font(.mono(11, .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text(active ? "включена" : owned ? "включить" : "\(themeCost) гем.")
+                        .font(.mono(10))
+                        .foregroundColor(active ? themes[i].color : .white.opacity(can ? 0.5 : 0.25))
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .stroke(active ? themes[i].color : Color.white.opacity(0.15), lineWidth: active ? 1.5 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!can)
     }
 }
 
@@ -405,7 +683,7 @@ struct TasksPanel: View {
                 HStack(alignment: .firstTextBaseline) {
                     DotText("\(done)/\(achievements.count)", dot: 3)
                     Spacer()
-                    Text("каждая задача +5% к доходу · сейчас ×\(fmtMult(game.achBonus))")
+                    Text("каждая: +5% к доходу и +1 гем · сейчас ×\(fmtMult(game.achBonus))")
                         .font(.mono(10))
                         .foregroundColor(.white.opacity(0.45))
                         .multilineTextAlignment(.trailing)
@@ -490,6 +768,9 @@ struct InfoPanel: View {
                 stat("Лучший доход", fmt(game.d.bestIncome) + "/с")
                 stat("Продано точек", fmt(game.d.itemsSold))
                 stat("Поймано красных", "\(game.d.goldenCaught)")
+                stat("Заказов выполнено", "\(game.d.ordersDone)")
+                stat("Гемов собрано", "\(game.d.gemsTotal)")
+                stat("Дней подряд", "\(game.d.dailyStreak)")
                 stat("Турбо включено", "\(game.d.turbosUsed)")
                 stat("Перезапусков", "\(game.d.resets)")
                 stat("Тапов по ленте", "\(game.d.taps)")
@@ -497,18 +778,11 @@ struct InfoPanel: View {
                 SectionTitle(text: "МНОЖИТЕЛИ")
                 stat("Чипы", "×" + fmtMult(game.chipBonus))
                 stat("Задачи", "×" + fmtMult(game.achBonus))
+                stat("Двойной доход", "×" + fmtMult(game.premiumBonus))
                 stat("Офлайн", "\(Int(game.offlineEff * 100))% до \(Int(game.offlineCap / 3600)) ч")
 
                 SectionTitle(text: "НАСТРОЙКИ")
-                HStack {
-                    Text("Вибрация")
-                        .font(.mono(12))
-                        .foregroundColor(.white)
-                    Spacer()
-                    DotToggle(on: game.d.haptics) { game.setHaptics(!game.d.haptics) }
-                }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 8)
+                ToggleRow(title: "Вибрация", on: game.d.haptics) { game.setHaptics(!game.d.haptics) }
                 Button {
                     confirmWipe = true
                 } label: {
@@ -523,17 +797,17 @@ struct InfoPanel: View {
 
                 SectionTitle(text: "КАК ИГРАТЬ")
                 Text("""
-                Точки едут по ленте и проходят станции, каждая умножает их цену. В конце ленты точка продаётся.
+                Точки едут по ленте через станции и продаются в конце.
 
-                Поток упирается в скорость ленты: если горит «ЛЕНТА НЕ УСПЕВАЕТ», качай ленту.
+                Станции бывают четырёх типов. Множитель (круг) умножает цену. Краска (ромб) красит точки в красный, они стоят ×7 и ловятся тапом. Клон (двойной круг) делает копии. Контейнер (квадрат) пакует 5 точек в ящик и умножает его. Тип выбирается перед постройкой, долгое нажатие на станцию сносит её.
 
-                Тапни по красной точке, чтобы забрать её сразу втрое дороже. Тапы и красные точки заряжают турбо.
+                Поток упирается в скорость ленты: если горит «ЛЕНТА НЕ УСПЕВАЕТ», качай ленту. Вторая и третья параллельные ленты умножают поток.
 
-                Свайп по ленте влево и вправо переключает линии. Все линии работают одновременно.
+                Тапы и красные точки заряжают турбо. Заказы дают деньги, а каждый 5-й заказ ещё и гем.
 
-                Станция при постройке даёт ×2, каждый следующий уровень +0.5, максимум уровень 10.
+                Свайп по ленте переключает линии. Все линии работают одновременно.
 
-                Когда рост замедлится, перезапускай фабрику: чипы дают постоянный бонус и покупают автоматику.
+                Когда рост замедлится, перезапускай фабрику ради чипов. Гемы только зарабатываются: лови редкие ромбы на ленте.
                 """)
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.55))
@@ -541,7 +815,7 @@ struct InfoPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 22)
 
-                DotText("DOTLINE 0.2", dot: 1.6, color: .white.opacity(0.25))
+                DotText("DOTLINE 0.3", dot: 1.6, color: .white.opacity(0.25))
                     .padding(.top, 24)
             }
             .padding(.bottom, 30)
@@ -550,7 +824,7 @@ struct InfoPanel: View {
             Button("Отмена", role: .cancel) {}
             Button("Стереть", role: .destructive) { game.hardReset() }
         } message: {
-            Text("Пропадёт всё: деньги, чипы, задачи и статистика. Отменить нельзя.")
+            Text("Пропадёт всё: деньги, чипы, гемы, задачи и статистика. Отменить нельзя.")
         }
     }
 
