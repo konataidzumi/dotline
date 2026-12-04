@@ -294,8 +294,21 @@ final class Game: ObservableObject {
         }
     }
 
+    /// Product of all station effects. Paint stations are combined: a dot can only turn red once.
     func totalMult(_ k: Int) -> Double {
-        (0..<Game.stationCount).reduce(1.0) { $0 * stationEff(k, $1) }
+        let line = d.lines[k]
+        var m = 1.0
+        var notPainted = 1.0
+        for i in 0..<Game.stationCount {
+            let l = line.stations[i]
+            guard l > 0 else { continue }
+            if line.type(i) == .paint {
+                notPainted *= 1 - Game.paintChance(l)
+            } else {
+                m *= stationEff(k, i)
+            }
+        }
+        return m * (1 + (1 - notPainted) * (goldenMult - 1))
     }
     func batch(_ k: Int) -> Double { max(1, speed(k) / Game.maxVisualSpeed) }
     func visualSpeed(_ k: Int) -> Double { speed(k) / batch(k) }
