@@ -1,0 +1,51 @@
+name: build-ipa
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build
+        run: |
+          xcodebuild -project Dotline.xcodeproj -target Dotline \
+            -configuration Release -sdk iphoneos \
+            SYMROOT="$PWD/build" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/Dotline.app Payload/
+          ldid -S Payload/Dotline.app/Dotline
+          zip -qry Dotline.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dotline-ipa
+          path: Dotline.ipa
+
+      - name: Publish release "latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest Dotline.ipa \
+            --title "Dotline build ${{ github.run_number }}" \
+            --notes "Свежая сборка для TrollStore."
