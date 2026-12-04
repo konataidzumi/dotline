@@ -23,9 +23,12 @@ struct RootView: View {
                 VStack(spacing: 0) {
                     HeaderView(game: game)
                         .padding(.horizontal, 22)
-                        .padding(.top, 10)
+                        .padding(.top, 8)
+                    LineBar(game: game)
+                        .padding(.horizontal, 22)
+                        .padding(.top, 12)
                     BeltView(game: game)
-                        .frame(height: geo.size.height * 0.40)
+                        .frame(height: geo.size.height * 0.34)
                     PanelView(game: game)
                 }
             }
@@ -33,6 +36,14 @@ struct RootView: View {
                 OfflineView(amount: e) { game.offlineEarned = nil }
             }
         }
+        .overlay(alignment: .top) {
+            if let t = game.toast {
+                ToastView(text: t)
+                    .padding(.top, 4)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.25), value: game.toast)
         .onAppear { game.start() }
         .onChange(of: phase) { p in
             switch p {
@@ -62,29 +73,118 @@ struct DotGrid: View {
     }
 }
 
+// MARK: - Header
+
 struct HeaderView: View {
     @ObservedObject var game: Game
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
                 DotText("DOTLINE", dot: 2, color: .white.opacity(0.45))
                 Spacer()
-                if game.d.chips > 0 {
-                    DotText("+\(game.d.chips * 10)%", dot: 2, color: .nRed)
+                if game.globalMultNoTurbo > 1.0001 {
+                    DotText("X" + fmtMult(game.globalMultNoTurbo), dot: 2, color: .nRed)
                 }
             }
             DotText(fmt(game.d.money), dot: 6)
             HStack(spacing: 10) {
-                DotText("+" + fmt(game.income) + "/S", dot: 2.2, color: .white.opacity(0.6))
-                if game.overloaded {
+                DotText("+" + fmt(game.income) + "/S", dot: 2.2,
+                        color: game.turboActive ? .nRed : .white.opacity(0.6))
+                if game.anyOverloaded {
                     Text("ЛЕНТА НЕ УСПЕВАЕТ")
                         .font(.mono(10, .medium))
                         .foregroundColor(.nRed)
                 }
             }
+            TurboBar(game: game)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+func fmtMult(_ v: Double) -> String {
+    if v < 10 { return String(format: "%.2f", v) }
+    return fmt(v)
+}
+
+struct TurboBar: View {
+    @ObservedObject var game: Game
+
+    var body: some View {
+        let ready = game.turboReady
+        let active = game.turboActive
+        let fill = active ? game.turboLeft / game.turboDuration : game.d.turboCharge
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                ForEach(0..<20, id: \.self) { i in
+                    Circle()
+                        .fill(Double(i) < fill * 20
+                              ? ((active || ready) ? Color.nRed : Color.white.opacity(0.85))
+                              : Color.white.opacity(0.15))
+                        .frame(width: 5, height: 5)
+                }
+            }
+            Spacer(minLength: 4)
+            if active {
+                Text("ТУРБО ×\(Int(game.turboPower)) · \(Int(ceil(game.turboLeft)))С")
+                    .font(.mono(11, .bold))
+                    .foregroundColor(.nRed)
+            } else {
+                Button {
+                    game.activateTurbo()
+                } label: {
+                    Text("ТУРБО")
+                        .font(.mono(11, .bold))
+                        .foregroundColor(ready ? .white : .white.opacity(0.3))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(ready ? Color.nRed : Color.clear)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(ready ? 0 : 0.2), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(!ready)
+            }
+        }
+        .frame(height: 26)
+    }
+}
+
+// MARK: - Line selector & belt
+
+struct LineBar: View {
+    @ObservedObject var game: Game
+
+    var body: some View {
+        HStack(spacing: 10) {
+            DotText("LINE \(game.cur + 1)", dot: 2, color: .white.opacity(0.8))
+            if game.cur > 0 {
+                DotText("X" + fmt(Game.lineValueMult(game.cur)), dot: 2, color: .white.opacity(0.35))
+            }
+            Spacer()
+            HStack(spacing: 8) {
+                ForEach(0..<Game.maxLines, id: \.self) { k in
+                    if k < game.d.lines.count {
+                        Button {
+                            game.selectLine(k)
+                        } label: {
+                            Circle()
+                                .fill(k == game.cur ? Color.white : Color.white.opacity(0.3))
+                                .frame(width: 8, height: 8)
+                                .padding(6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Circle()
+                            .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                            .frame(width: 8, height: 8)
+                            .padding(6)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -100,147 +200,37 @@ struct BeltView: View {
         }
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0).onEnded { v in
-            game.tap(at: v.location)
+            let dx = v.translation.width
+            let dy = v.translation.height
+            if abs(dx) > 40 && abs(dx) > abs(dy) {
+                game.switchLine(dx < 0 ? 1 : -1)
+            } else if hypot(dx, dy) < 14 {
+                game.tap(at: v.location)
+            }
         })
     }
 }
 
-struct PanelView: View {
-    @ObservedObject var game: Game
-    @State private var confirmReset = false
+// MARK: - Overlays
+
+struct ToastView: View {
+    let text: String
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("УЛУЧШЕНИЯ")
-                    .font(.mono(11, .medium))
-                    .tracking(1.5)
-                    .foregroundColor(.white.opacity(0.45))
-                Spacer()
-                HStack(spacing: 0) {
-                    ForEach(BuyMode.allCases, id: \.self) { m in
-                        Button {
-                            game.buyMode = m
-                        } label: {
-                            Text(m.label)
-                                .font(.mono(11, .bold))
-                                .foregroundColor(game.buyMode == m ? .black : .white.opacity(0.6))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
-                                .background(game.buyMode == m ? Color.white : Color.clear)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(2)
-                .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 1))
-            }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 10)
-
-            Rectangle().fill(Color.white.opacity(0.12)).frame(height: 1)
-
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 0) {
-                    ForEach(game.rows) { row in
-                        UpgradeRowView(row: row) { game.buy(row.kind) }
-                        Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-                            .padding(.horizontal, 22)
-                    }
-                    prestige
-                }
-                .padding(.bottom, 30)
-            }
+        HStack(spacing: 8) {
+            Circle().fill(Color.nRed).frame(width: 6, height: 6)
+            Text(text)
+                .font(.mono(11, .bold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
         }
-        .alert("Перезапустить фабрику?", isPresented: $confirmReset) {
-            Button("Отмена", role: .cancel) {}
-            Button("Перезапуск", role: .destructive) { game.prestige() }
-        } message: {
-            Text("Деньги и улучшения обнулятся. Получишь чипов: \(game.pendingChips).")
-        }
-    }
-
-    private var prestige: some View {
-        let pending = game.pendingChips
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("ПЕРЕЗАПУСК")
-                    .font(.mono(13, .semibold))
-                    .foregroundColor(.nRed)
-                Spacer()
-                Text("чипов: \(game.d.chips)")
-                    .font(.mono(11))
-                    .foregroundColor(.white.opacity(0.5))
-            }
-            Text("Сбрось фабрику и получи чипы. Каждый чип навсегда даёт +10% к доходу.")
-                .font(.mono(11))
-                .foregroundColor(.white.opacity(0.5))
-                .fixedSize(horizontal: false, vertical: true)
-            Text(pending > 0 ? "готово чипов: \(pending)" : "следующий чип через \(fmt(game.nextChipIn))")
-                .font(.mono(11))
-                .foregroundColor(.white.opacity(0.75))
-            Button {
-                confirmReset = true
-            } label: {
-                Text(pending > 0 ? "ПЕРЕЗАПУСТИТЬ  +\(pending)" : "ПОКА РАНО")
-                    .font(.mono(12, .bold))
-                    .foregroundColor(pending > 0 ? .white : .white.opacity(0.3))
-                    .frame(maxWidth: .infinity, minHeight: 42)
-                    .background(pending > 0 ? Color.nRed : Color.clear)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(pending > 0 ? 0 : 0.2), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .disabled(pending == 0)
-            .padding(.top, 4)
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 18)
-    }
-}
-
-struct UpgradeRowView: View {
-    let row: RowModel
-    let action: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(row.title)
-                        .font(.mono(13, .semibold))
-                        .foregroundColor(.white)
-                    Text(row.level)
-                        .font(.mono(11))
-                        .foregroundColor(.white.opacity(0.4))
-                }
-                Text(row.detail)
-                    .font(.mono(11))
-                    .foregroundColor(row.warn ? .nRed : .white.opacity(0.5))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-            Spacer(minLength: 8)
-            Button(action: action) {
-                VStack(spacing: 3) {
-                    DotText(fmt(row.cost), dot: 2, color: row.canBuy ? .black : .white.opacity(0.35))
-                    if row.n > 1 {
-                        Text("+\(row.n)")
-                            .font(.mono(9, .bold))
-                            .foregroundColor(row.canBuy ? .black.opacity(0.55) : .white.opacity(0.3))
-                    }
-                }
-                .frame(minWidth: 88, minHeight: 42)
-                .background(row.canBuy ? Color.white : Color.clear)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(row.canBuy ? 0 : 0.2), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .disabled(!row.canBuy)
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.black)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.3), lineWidth: 1))
+        .padding(.horizontal, 16)
     }
 }
 
@@ -250,14 +240,14 @@ struct OfflineView: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.88).ignoresSafeArea()
+            Color.black.opacity(0.9).ignoresSafeArea()
             VStack(spacing: 18) {
                 Text("ПОКА ТЕБЯ НЕ БЫЛО")
                     .font(.mono(12, .medium))
                     .tracking(1.5)
                     .foregroundColor(.white.opacity(0.5))
                 DotText("+" + fmt(amount), dot: 5)
-                Text("фабрика работала на 50%")
+                Text("фабрика работала без тебя")
                     .font(.mono(11))
                     .foregroundColor(.white.opacity(0.4))
                 Button(action: close) {
